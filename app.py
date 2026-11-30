@@ -73,6 +73,7 @@ STRICT_MODERATION = (
     os.environ.get("STRICT_MODERATION") or "false"
 ).strip().lower() == "true"
 VIDEO_MAX_SAMPLE_FRAMES = int(os.environ.get("VIDEO_MAX_SAMPLE_FRAMES") or "3")
+MAX_VIDEO_MB = int(os.environ.get("MAX_VIDEO_MB") or "40")
 
 BLOCKED_LINK_PATTERNS = [
     r"(porn|xxx|nsfw|nude|nudity|sex|escort|onlyfans|camgirl|hentai|erotic|xvideos|xnxx|pornhub|redtube|xhamster|brazzers|chaturbate|stripchat)",
@@ -80,29 +81,42 @@ BLOCKED_LINK_PATTERNS = [
 
 LOGIN_MAX_ATTEMPTS = 5
 LOGIN_LOCK_SECONDS = 120
+_LOGIN_TRACKER: dict[str, dict[str, float | int]] = {}
+
+
+def _get_client_key() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    ip = forwarded or (request.remote_addr or "unknown")
+    return f"{ip}:{ADMIN_USERNAME}"
 
 
 def _check_login_lock() -> int:
-    locked_until = session.get("admin_locked_until", 0)
+    key = _get_client_key()
     now = time.time()
+    entry = _LOGIN_TRACKER.get(key)
+    if not entry:
+        return 0
+    locked_until = float(entry.get("locked_until", 0.0))
     if locked_until and now < locked_until:
         return int(locked_until - now)
     if locked_until and now >= locked_until:
-        session.pop("admin_locked_until", None)
-        session["admin_failed_attempts"] = 0
+        _LOGIN_TRACKER.pop(key, None)
     return 0
 
 
 def _record_failed_login() -> None:
-    attempts = int(session.get("admin_failed_attempts", 0)) + 1
-    session["admin_failed_attempts"] = attempts
+    key = _get_client_key()
+    now = time.time()
+    entry = _LOGIN_TRACKER.get(key) or {"attempts": 0, "locked_until": 0.0}
+    attempts = int(entry.get("attempts", 0)) + 1
+    locked_until = float(entry.get("locked_until", 0.0))
     if attempts >= LOGIN_MAX_ATTEMPTS:
-        session["admin_locked_until"] = time.time() + LOGIN_LOCK_SECONDS
+        locked_until = now + LOGIN_LOCK_SECONDS
+    _LOGIN_TRACKER[key] = {"attempts": attempts, "locked_until": locked_until}
 
 
 def _reset_login_attempts() -> None:
-    session.pop("admin_failed_attempts", None)
-    session.pop("admin_locked_until", None)
+    _LOGIN_TRACKER.pop(_get_client_key(), None)
 
 
 def cloudinary_is_configured() -> bool:
@@ -171,6 +185,43 @@ def _file_sha256(file_storage) -> str:
         h.update(chunk)
     stream.seek(0)
     return h.hexdigest()
+
+
+def _validate_file_signature(file_storage, kind: str) -> tuple[bool, str]:
+    """Basic file header/signature verification against disguised executables or scripts."""
+    stream = file_storage.stream
+    stream.seek(0)
+    header = stream.read(16)
+    stream.seek(0)
+
+    if not header:
+        return False, "Uploaded file is empty."
+
+    # Block Windows PE executables ("MZ") and ELF binaries ("\\x7fELF")
+    if header.startswith(b"MZ") or header.startswith(b"\x7fELF"):
+        return False, "Executable binaries are not allowed."
+
+    if kind == "doc":
+        ext = os.path.splitext((file_storage.filename or "").lower())[1]
+        if ext == ".pdf" and not header.startswith(b"%PDF-"):
+            return False, "Invalid PDF file signature."
+        if ext in (".docx", ".pptx") and not header.startswith(b"PK\x03\x04"):
+            return False, "Invalid Office archive signature."
+        if ext in (".doc", ".ppt") and not header.startswith(b"\xd0\xcf\x11\xe0"):
+            return False, "Invalid legacy Office file signature."
+
+    return True, "Valid signature"
+
+
+def _check_video_size_limit(file_storage) -> tuple[bool, str]:
+    stream = file_storage.stream
+    stream.seek(0, os.SEEK_END)
+    size_bytes = stream.tell()
+    stream.seek(0)
+    max_bytes = MAX_VIDEO_MB * 1024 * 1024
+    if size_bytes > max_bytes:
+        return False, f"Video exceeds the {MAX_VIDEO_MB} MB limit for safe frame inspection."
+    return True, "Within video size limit"
 
 
 def _encode_multipart_file(
@@ -321,6 +372,7 @@ def _extract_video_sample_frames(file_storage, ext: str = ".mp4") -> list[bytes]
             encoded_ok, buf = cv2.imencode(".jpg", small_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 65])
             if encoded_ok:
                 frames_jpeg.append(buf.tobytes())
+            del frame, small_frame
 
         return frames_jpeg
     finally:
@@ -696,6 +748,8 @@ def require_admin():
 
 @app.after_request
 def add_security_headers(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
     if request.path.startswith("/admin"):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -748,39 +802,43 @@ def photo_qr():
         elif not (file.mimetype or "").startswith("image/"):
             flash("Only image files are allowed on the Photo QR page.", "error")
         else:
-            try:
-                nudity_ok, nudity_reason = check_media_nudity(file, "photo")
-                if not nudity_ok:
-                    log_moderation_alert("public", "photo", nudity_reason, file_storage=file)
-                    flash(
-                        "Blocked: nudity or explicit photos are not allowed and no QR code was generated.",
-                        "error",
+            sig_ok, sig_msg = _validate_file_signature(file, "photo")
+            if not sig_ok:
+                flash(sig_msg, "error")
+            else:
+                try:
+                    nudity_ok, nudity_reason = check_media_nudity(file, "photo")
+                    if not nudity_ok:
+                        log_moderation_alert("public", "photo", nudity_reason, file_storage=file)
+                        flash(
+                            "Blocked: nudity or explicit photos are not allowed and no QR code was generated.",
+                            "error",
+                        )
+                        return render_template("photo_qr.html", qr_uri=None, media_url=None)
+
+                    is_safe, vt_msg = scan_file_with_virustotal(file)
+                    if not is_safe:
+                        flash(vt_msg, "error")
+                        return render_template("photo_qr.html", qr_uri=None, media_url=None)
+
+                    folder = CLOUDINARY_FOLDERS[("public", "photo")]
+                    uploaded = upload_media_to_cloudinary(file, folder=folder)
+                    media_url = uploaded["secure_url"]
+                    qr_uri = make_qr_data_uri(media_url)
+                    save_metadata_firestore(
+                        "public_qr_logs",
+                        {
+                            "source": "public",
+                            "type": "photo",
+                            "folder": folder,
+                            "media_url": media_url,
+                            "cloudinary_public_id": uploaded["public_id"],
+                            "format": uploaded["format"],
+                            "bytes": uploaded["bytes"],
+                        },
                     )
-                    return render_template("photo_qr.html", qr_uri=None, media_url=None)
-
-                is_safe, vt_msg = scan_file_with_virustotal(file)
-                if not is_safe:
-                    flash(vt_msg, "error")
-                    return render_template("photo_qr.html", qr_uri=None, media_url=None)
-
-                folder = CLOUDINARY_FOLDERS[("public", "photo")]
-                uploaded = upload_media_to_cloudinary(file, folder=folder)
-                media_url = uploaded["secure_url"]
-                qr_uri = make_qr_data_uri(media_url)
-                save_metadata_firestore(
-                    "public_qr_logs",
-                    {
-                        "source": "public",
-                        "type": "photo",
-                        "folder": folder,
-                        "media_url": media_url,
-                        "cloudinary_public_id": uploaded["public_id"],
-                        "format": uploaded["format"],
-                        "bytes": uploaded["bytes"],
-                    },
-                )
-            except Exception as exc:
-                flash(f"Upload failed: {exc}", "error")
+                except Exception as exc:
+                    flash(f"Upload failed: {exc}", "error")
 
     return render_template("photo_qr.html", qr_uri=qr_uri, media_url=media_url)
 
@@ -797,39 +855,46 @@ def video_qr():
         elif not (file.mimetype or "").startswith("video/"):
             flash("Only video files are allowed on the Video QR page.", "error")
         else:
-            try:
-                nudity_ok, nudity_reason = check_media_nudity(file, "video")
-                if not nudity_ok:
-                    log_moderation_alert("public", "video", nudity_reason, file_storage=file)
-                    flash(
-                        "Blocked: nudity or explicit videos are not allowed and no QR code was generated.",
-                        "error",
+            size_ok, size_msg = _check_video_size_limit(file)
+            sig_ok, sig_msg = _validate_file_signature(file, "video")
+            if not size_ok:
+                flash(size_msg, "error")
+            elif not sig_ok:
+                flash(sig_msg, "error")
+            else:
+                try:
+                    nudity_ok, nudity_reason = check_media_nudity(file, "video")
+                    if not nudity_ok:
+                        log_moderation_alert("public", "video", nudity_reason, file_storage=file)
+                        flash(
+                            "Blocked: nudity or explicit videos are not allowed and no QR code was generated.",
+                            "error",
+                        )
+                        return render_template("video_qr.html", qr_uri=None, media_url=None)
+
+                    is_safe, vt_msg = scan_file_with_virustotal(file)
+                    if not is_safe:
+                        flash(vt_msg, "error")
+                        return render_template("video_qr.html", qr_uri=None, media_url=None)
+
+                    folder = CLOUDINARY_FOLDERS[("public", "video")]
+                    uploaded = upload_media_to_cloudinary(file, folder=folder)
+                    media_url = uploaded["secure_url"]
+                    qr_uri = make_qr_data_uri(media_url)
+                    save_metadata_firestore(
+                        "public_qr_logs",
+                        {
+                            "source": "public",
+                            "type": "video",
+                            "folder": folder,
+                            "media_url": media_url,
+                            "cloudinary_public_id": uploaded["public_id"],
+                            "format": uploaded["format"],
+                            "bytes": uploaded["bytes"],
+                        },
                     )
-                    return render_template("video_qr.html", qr_uri=None, media_url=None)
-
-                is_safe, vt_msg = scan_file_with_virustotal(file)
-                if not is_safe:
-                    flash(vt_msg, "error")
-                    return render_template("video_qr.html", qr_uri=None, media_url=None)
-
-                folder = CLOUDINARY_FOLDERS[("public", "video")]
-                uploaded = upload_media_to_cloudinary(file, folder=folder)
-                media_url = uploaded["secure_url"]
-                qr_uri = make_qr_data_uri(media_url)
-                save_metadata_firestore(
-                    "public_qr_logs",
-                    {
-                        "source": "public",
-                        "type": "video",
-                        "folder": folder,
-                        "media_url": media_url,
-                        "cloudinary_public_id": uploaded["public_id"],
-                        "format": uploaded["format"],
-                        "bytes": uploaded["bytes"],
-                    },
-                )
-            except Exception as exc:
-                flash(f"Upload failed: {exc}", "error")
+                except Exception as exc:
+                    flash(f"Upload failed: {exc}", "error")
 
     return render_template("video_qr.html", qr_uri=qr_uri, media_url=media_url)
 
@@ -846,11 +911,14 @@ def doc_qr():
             flash("Please select a Word, PDF, XML, or PowerPoint file.", "error")
         else:
             ext = os.path.splitext(file.filename.lower())[1]
+            sig_ok, sig_msg = _validate_file_signature(file, "doc")
             if ext not in ALLOWED_DOC_EXTENSIONS:
                 flash(
                     "Unsupported file format. Allowed: Word (.doc, .docx), PDF (.pdf), XML (.xml), PowerPoint (.ppt, .pptx).",
                     "error",
                 )
+            elif not sig_ok:
+                flash(sig_msg, "error")
             else:
                 try:
                     is_safe, vt_msg = scan_file_with_virustotal(file)
@@ -987,43 +1055,52 @@ def admin_dashboard():
             if not file or not file.filename:
                 flash(f"Please select a {upload_type} file.", "error")
             else:
-                try:
-                    nudity_ok, nudity_reason = check_media_nudity(file, upload_type)
-                    if not nudity_ok:
-                        log_moderation_alert("admin", upload_type, nudity_reason, file_storage=file)
-                        flash(
-                            f"Blocked: nudity or explicit {upload_type}s are not allowed and no QR code was generated.",
-                            "error",
-                        )
-                    else:
-                        is_safe, vt_msg = scan_file_with_virustotal(file)
-                        if not is_safe:
-                            flash(vt_msg, "error")
-                        else:
-                            folder = CLOUDINARY_FOLDERS[("admin", upload_type)]
-                            uploaded = upload_media_to_cloudinary(file, folder=folder)
-                            result_url = uploaded["secure_url"]
-                            qr_uri = make_qr_data_uri(result_url)
-                            save_metadata_firestore(
-                                "admin_qr_items",
-                                {
-                                    "source": "admin",
-                                    "title": title,
-                                    "type": upload_type,
-                                    "folder": folder,
-                                    "url": result_url,
-                                    "cloudinary_public_id": uploaded["public_id"],
-                                    "format": uploaded["format"],
-                                    "bytes": uploaded["bytes"],
-                                    "created_by": session.get("admin_user"),
-                                },
-                            )
+                size_ok, size_msg = (
+                    _check_video_size_limit(file) if upload_type == "video" else (True, "")
+                )
+                sig_ok, sig_msg = _validate_file_signature(file, upload_type)
+                if not size_ok:
+                    flash(size_msg, "error")
+                elif not sig_ok:
+                    flash(sig_msg, "error")
+                else:
+                    try:
+                        nudity_ok, nudity_reason = check_media_nudity(file, upload_type)
+                        if not nudity_ok:
+                            log_moderation_alert("admin", upload_type, nudity_reason, file_storage=file)
                             flash(
-                                f"{upload_type.capitalize()} uploaded to Cloudinary and metadata saved to Firestore.",
-                                "success",
+                                f"Blocked: nudity or explicit {upload_type}s are not allowed and no QR code was generated.",
+                                "error",
                             )
-                except Exception as exc:
-                    flash(f"Upload failed: {exc}", "error")
+                        else:
+                            is_safe, vt_msg = scan_file_with_virustotal(file)
+                            if not is_safe:
+                                flash(vt_msg, "error")
+                            else:
+                                folder = CLOUDINARY_FOLDERS[("admin", upload_type)]
+                                uploaded = upload_media_to_cloudinary(file, folder=folder)
+                                result_url = uploaded["secure_url"]
+                                qr_uri = make_qr_data_uri(result_url)
+                                save_metadata_firestore(
+                                    "admin_qr_items",
+                                    {
+                                        "source": "admin",
+                                        "title": title,
+                                        "type": upload_type,
+                                        "folder": folder,
+                                        "url": result_url,
+                                        "cloudinary_public_id": uploaded["public_id"],
+                                        "format": uploaded["format"],
+                                        "bytes": uploaded["bytes"],
+                                        "created_by": session.get("admin_user"),
+                                    },
+                                )
+                                flash(
+                                    f"{upload_type.capitalize()} uploaded to Cloudinary and metadata saved to Firestore.",
+                                    "success",
+                                )
+                    except Exception as exc:
+                        flash(f"Upload failed: {exc}", "error")
 
         elif upload_type == "doc":
             file = request.files.get("doc_file")
@@ -1031,11 +1108,14 @@ def admin_dashboard():
                 flash("Please select a Word, PDF, XML, or PowerPoint file.", "error")
             else:
                 ext = os.path.splitext(file.filename.lower())[1]
+                sig_ok, sig_msg = _validate_file_signature(file, "doc")
                 if ext not in ALLOWED_DOC_EXTENSIONS:
                     flash(
                         "Unsupported file format. Allowed: Word (.doc, .docx), PDF (.pdf), XML (.xml), PowerPoint (.ppt, .pptx).",
                         "error",
                     )
+                elif not sig_ok:
+                    flash(sig_msg, "error")
                 else:
                     try:
                         is_safe, vt_msg = scan_file_with_virustotal(file)
