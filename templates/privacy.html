@@ -1,48 +1,51 @@
 {% extends "base.html" %}
 
-{% block title %}Privacy Policy — QR Studio{% endblock %}
+{% block title %}Privacy Policy — SUREWAL.TECH{% endblock %}
 
 {% block content %}
-<section class="card">
-  <h1>Privacy Policy</h1>
-  <p class="subtitle">
-    How QR Studio Tech handles your links, uploaded files, QR codes, and metadata.
-  </p>
-
-  <div class="field">
-    <h3>1. No User Account Required</h3>
-    <p class="subtitle" style="margin: 6px 0 0;">
-      Public visitors can generate QR codes for links, photos, videos, and supported documents without creating a user account. We do not expose any public list or search feed of other users' links or uploads.
+  <section class="card">
+    <h1>Privacy Policy</h1>
+    <p class="subtitle">
+      How QR Studio under SUREWAL.TECH processes, moderates, stores, and protects data.
     </p>
-  </div>
 
-  <div class="field">
-    <h3>2. Storage &amp; Long-Lasting QR Codes</h3>
-    <p class="subtitle" style="margin: 6px 0 0;">
-      QR code PNG images are generated in memory rather than stored permanently on local server disk. Uploaded photos, videos, and documents are hosted on Cloudinary so your QR links remain accessible, while upload metadata (such as file type, folder path, size, and timestamp) is recorded in Firestore for operational and admin oversight.
-    </p>
-  </div>
+    <div class="field">
+      <h3>1. Intended Use &amp; Data We Process</h3>
+      <p class="subtitle" style="margin: 6px 0 0;">
+        QR Studio is built for positive office, educational, academic, and project workflows. When you generate a QR code, we process the target URL or uploaded file (photo, video, or document) along with basic technical metadata such as file format, file size, Cloudinary asset ID, and timestamp.
+      </p>
+    </div>
 
-  <div class="field">
-    <h3>3. Security &amp; Access Control</h3>
-    <p class="subtitle" style="margin: 6px 0 0;">
-      All form submissions are protected with CSRF tokens, session cookies are restricted, and admin features are protected behind authenticated admin credentials.
-    </p>
-  </div>
+    <div class="field">
+      <h3>2. Automated Safety, Moderation &amp; Malware Screening</h3>
+      <p class="subtitle" style="margin: 6px 0 0;">
+        Before generating a QR code or publishing files, uploads and links undergo automated safety verification:
+      </p>
+      <ul class="subtitle" style="margin: 6px 0 0; padding-left: 20px; line-height: 1.7;">
+        <li><strong>Nudity &amp; Explicit Content Screening:</strong> Photos and extracted sample frames from videos are checked via <strong>Sightengine</strong>, and links/text are screened against prohibited adult/explicit patterns.</li>
+        <li><strong>Malware Reputation Check:</strong> Uploaded files are checked using their cryptographic <strong>SHA-256 hash</strong> via <strong>VirusTotal</strong> before cloud hosting.</li>
+      </ul>
+    </div>
 
-  <div class="field">
-    <h3>4. Data Removal &amp; Contact</h3>
-    <p class="subtitle" style="margin: 6px 0 0;">
-      To request removal of an uploaded item or metadata entry, contact <strong>{{ contact_email }}</strong> with the relevant URL or details.
-    </p>
-  </div>
+    <div class="field">
+      <h3>3. Blocked Uploads &amp; Audit Logs</h3>
+      <p class="subtitle" style="margin: 6px 0 0;">
+        If an upload or link violates our rules and is blocked, no QR code is generated and explicit media files are <strong>not</strong> stored. Only non-sensitive operational details (content type, block reason, file extension, SHA-256 hash, or truncated blocked target) are logged in Firestore (<code>moderation_alerts</code>) for platform security.
+      </p>
+    </div>
 
-  <div class="field" style="margin-bottom: 0;">
-    <h3>5. Copyright &amp; Creator</h3>
-    <p class="subtitle" style="margin: 6px 0 0;">
-      &copy; 2026 <strong>QR Studio Tech</strong>. All rights reserved. Created by <strong>Mohit Surewal</strong>.
-    </p>
-  </div>
+    <div class="field">
+      <h3>4. Storage, Third-Party Services &amp; Data Removal</h3>
+      <p class="subtitle" style="margin: 6px 0 0;">
+        Approved media and documents are hosted on <strong>Cloudinary</strong>, and metadata records are stored in <strong>Firebase Firestore</strong>. Public users cannot browse other users' uploads. If you need any record or hosted file removed, contact <strong>{{ contact_email }}</strong> with the target URL or details.
+      </p>
+    </div>
 
-</section>
+    <div class="field" style="margin-bottom: 0;">
+      <h3>5. Policy Updates &amp; Ownership</h3>
+      <p class="subtitle" style="margin: 6px 0 0;">
+        &copy; 2026 <strong>SUREWAL.TECH</strong>. Created by <strong>Mohit Surewal</strong>. We may update this policy as security and platform features evolve.
+      </p>
+    </div>
+  </section>
 {% endblock %}
